@@ -28,7 +28,7 @@ dag = DAG(
     default_args=default_args,
     params={
         # provide either a city OR explicit latitude/longitude
-        "city": "Bucharest",
+        "city": "Cluj-Napoca",
         "latitude": None,
         "longitude": None,
         # e.g. "Europe/Bucharest" for local; defaults to "UTC"
@@ -149,4 +149,3 @@ with dag:
     doc = fetch_daily_weather(loc)  # Airflow passes {{ ds }} automatically into task with param name 'ds'
     path = store_json(doc, dag.params)
     start >> loc >> doc >> path >> end
-
