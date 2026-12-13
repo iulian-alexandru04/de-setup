@@ -1,0 +1,16 @@
+# Files in this folder that are NOT DAGs.
+#
+# Airflow's dag-processor imports every .py here to discover DAG objects. These
+# are a CLI tool and a library module: importing them produces no DAGs and, if
+# their heavy dependencies are missing from the Airflow image, logs a broken-DAG
+# import error on every parse cycle.
+#
+# The scraper itself runs in the Playwright image via KubernetesPodOperator;
+# booking_dag.py is the DAG that drives it and must NOT be listed here.
+#
+# One pattern per line. Written to match under either ignore syntax
+# (core.dag_ignore_file_syntax = regexp or glob).
+scrape_booking.py
+scrape_booking_predeal.py
+booking_scraper.py
+manual_scrape.py

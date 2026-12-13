@@ -43,7 +43,13 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
-from playwright.sync_api import sync_playwright
+# NOTE: playwright is imported lazily, inside Browser.__enter__, NOT here.
+# This file lives in the Airflow dags/ folder, where the dag-processor imports
+# every .py just to discover DAG objects. The Airflow image has no playwright,
+# so a module-level import fails at PARSE time and the file is reported as a
+# broken DAG on every parse cycle. booking_scraper.py defers its import for the
+# same reason. The scrape itself runs in the Playwright image via KPO — see
+# booking_dag.py.
 
 log = logging.getLogger("booking_scraper")
 
@@ -245,11 +251,20 @@ class Browser:
         self.headless = headless
 
     def __enter__(self):
+        from playwright.sync_api import sync_playwright
+
+        # Extra Chromium flags, space-separated. Set in the pod but not locally:
+        # Chromium refuses its own sandbox when it cannot create user
+        # namespaces, which is the case in a container without SYS_ADMIN, so a
+        # pod run needs --no-sandbox. Local runs keep the sandbox enabled.
+        extra_args = os.environ.get("BOOKING_CHROMIUM_ARGS", "").split()
+
         self._pw = sync_playwright().start()
         try:
             self._browser = self._pw.chromium.launch(
                 headless=self.headless,
-                args=["--disable-blink-features=AutomationControlled"],
+                args=["--disable-blink-features=AutomationControlled",
+                      *extra_args],
             )
             return self._browser.new_context(
                 user_agent=USER_AGENT,
