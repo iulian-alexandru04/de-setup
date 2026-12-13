@@ -82,15 +82,22 @@ WINDOWS = [
 
 # --------------------------------------------------------------------------- tasks
 
-@task(multiple_outputs=True)
-def publish_script() -> dict[str, str]:
-    """Copy the git-synced scraper into a ConfigMap for the KPO pod to mount.
+@task
+def publish_script() -> list[list[str]]:
+    """Publish the scraper into a ConfigMap and return one argv list per window.
 
-    Returns the content digest (for provenance) and the output directory, which
-    is computed here rather than templated from `ds`. Deliberate: Airflow 3
-    allows runs with a NULL logical_date, and `airflow dags trigger` creates one
-    by default, so `{{ ds }}` is not always available. The scrape date is also
-    the more honest key for this data — it is when prices were observed.
+    Returning the full argv matrix — rather than a path for the KPO task to
+    interpolate with Jinja — is deliberate. `{{ ti.xcom_pull(...) }}` inside a
+    MAPPED task's template resolves relative to that task's own map_index, so it
+    finds nothing for an upstream task stored at map_index=-1 and renders the
+    literal string "None" into argv. Expanding over this return value instead
+    lets Airflow resolve the XComArg natively, and makes the dependency real
+    rather than something a template happens to imply.
+
+    The output directory is computed here rather than from `{{ ds }}` because
+    Airflow 3 allows runs with a NULL logical_date (and `airflow dags trigger`
+    creates one by default), so `ds` is not always available. The scrape date is
+    also the more honest key for this data — it is when prices were observed.
     """
     from kubernetes import client, config
     from kubernetes.client.exceptions import ApiException
@@ -125,10 +132,18 @@ def publish_script() -> dict[str, str]:
         log.info("Created ConfigMap %s (sha %s)", CONFIGMAP_NAME, digest)
 
     scrape_date = datetime.now(timezone.utc).date().isoformat()
-    return {
-        "sha": digest,
-        "out_dir": f"{DATA_ROOT}/{DEST_SLUG}/{scrape_date}",
-    }
+    out_dir = f"{DATA_ROOT}/{DEST_SLUG}/{scrape_date}"
+    log.info("sha %s -> output directory %s", digest, out_dir)
+
+    return [
+        [
+            f"{SCRIPT_MOUNT}/{SCRIPT_NAME}",
+            "--destination", DESTINATION,
+            "--window", window,
+            "--out-dir", out_dir,
+        ]
+        for window in WINDOWS
+    ]
 
 
 # --------------------------------------------------------------------------- dag
@@ -154,7 +169,7 @@ def publish_script() -> dict[str, str]:
 def booking_comp_scrape():
     published = publish_script()
 
-    scrape = KubernetesPodOperator.partial(
+    KubernetesPodOperator.partial(
         task_id="scrape",
         image=IMAGE,
         # The image's entrypoint is not python, so be explicit. `python3`, not
@@ -199,8 +214,11 @@ def booking_comp_scrape():
             # namespaces, which is the case in a pod without SYS_ADMIN. Set
             # only here, so local runs keep the sandbox.
             "BOOKING_CHROMIUM_ARGS": "--no-sandbox",
-            # Provenance: which revision of the script this pod actually ran.
-            "SCRAPER_SHA": "{{ ti.xcom_pull(task_ids='publish_script', key='sha') }}",
+            # No SCRAPER_SHA here: a `{{ ti.xcom_pull(...) }}` in a MAPPED task
+            # resolves against that task's own map_index, finds nothing for an
+            # upstream stored at map_index=-1, and renders the literal "None".
+            # The digest is recorded in publish_script's log and on the
+            # ConfigMap's `scraper-sha` label instead.
         },
         volumes=[
             # Shared between the init container (writes) and the scraper
@@ -254,24 +272,12 @@ def booking_comp_scrape():
         on_finish_action="delete_succeeded_pod",
         # The image is large and pulled over WiFi on first use.
         startup_timeout_seconds=600,
-    ).expand(
-        arguments=[
-            [
-                f"{SCRIPT_MOUNT}/{SCRIPT_NAME}",
-                "--destination", DESTINATION,
-                "--window", w,
-                "--out-dir",
-                "{{ ti.xcom_pull(task_ids='publish_script', key='out_dir') }}",
-            ]
-            for w in WINDOWS
-        ]
-    )
-
-    # REQUIRED, not decorative. A Jinja `ti.xcom_pull` does not create a task
-    # dependency — it is just a template that renders at run time. Without this
-    # edge the mapped pods could start before publish_script had written the
-    # ConfigMap, and would mount either a stale script or nothing at all.
-    published >> scrape
+    # Expanding over publish_script's return value, not over a literal list with
+    # Jinja inside it. This is what makes the dependency real: Airflow resolves
+    # the XComArg before fanning out, so the mapped pods cannot start until the
+    # ConfigMap has been written, and `--out-dir` arrives as a resolved value
+    # rather than a template that can quietly render to "None".
+    ).expand(arguments=published)
 
 
 booking_comp_scrape()
